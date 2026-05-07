@@ -784,6 +784,43 @@ input[type="color"]::-webkit-color-swatch {
     text-align: center;
 }
 
+/* Edge-resize widget: small inline form for adding/removing rows or columns
+   on a single edge of the grid. Sits inside the Grid Setup panel. */
+.resize-widget {
+    margin-top: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px dashed var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.resize-header {
+    /* Match the panel <h2> styling so this sub-section header reads the same
+       as "Grid Setup", "Color Palette", etc. */
+    font-family: var(--font-display);
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin: 0;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+}
+
+.resize-label {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+}
+
+.resize-buttons {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.resize-buttons .btn {
+    flex: 1;
+}
+
 .export-options {
     display: flex;
     flex-direction: column;
@@ -843,7 +880,14 @@ input[type="color"]::-webkit-color-swatch {
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
     display: flex;
-    justify-content: flex-end;
+    /* Left = history (undo/redo), right = zoom. */
+    justify-content: space-between;
+    align-items: center;
+}
+
+.history-controls {
+    display: flex;
+    gap: 0.25rem;
     align-items: center;
 }
 
@@ -1188,4 +1232,46 @@ input[type="color"]::-webkit-color-swatch {
 .picked-color-qty:focus {
     outline: none;
     border-color: var(--accent);
+}
+
+/* ============================================================================
+   Architectural dimension lines (drawn alongside the hex grid)
+   ============================================================================ */
+
+/* Solid dimension line + tick slashes. Stroke width stays constant across
+   zoom levels so the linework doesn't get chunky when zoomed in. */
+.dim-line,
+.dim-tick {
+    stroke: var(--text-secondary);
+    stroke-width: 1;
+    vector-effect: non-scaling-stroke;
+    fill: none;
+}
+
+/* Extension lines link the object edge to the dim line. Slightly faded and
+   dashed so they read as "construction lines" rather than part of the object. */
+.dim-extension {
+    stroke: var(--text-secondary);
+    stroke-width: 1;
+    stroke-dasharray: 3 2;
+    opacity: 0.55;
+    vector-effect: non-scaling-stroke;
+    fill: none;
+}
+
+.dim-label {
+    fill: var(--text-primary);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 22px;
+    font-weight: 500;
+    /* Disable text from intercepting clicks so it never blocks hex selection
+       (irrelevant in current layout but defensive). */
+    pointer-events: none;
+}
+
+/* Slightly muted treatment for the inner "trimmed" dimension to keep the
+   primary "outer" reading dominant. */
+.dim-label-inner {
+    fill: var(--text-secondary);
+    font-weight: 400;
 }

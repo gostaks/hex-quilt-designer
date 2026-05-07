@@ -12,9 +12,17 @@
 // State Management
 // ============================================================================
 
+// Current pattern file format version. Bump this whenever the on-disk schema
+// or the *meaning* of a stored field changes.
+//   v1.0: legacy. `hexRealSize` was point-to-point distance.
+//   v2.0: `hexRealSize` is now the hexagon edge length (the standard quilter
+//         measurement). Loaders detect missing or older versions and prompt
+//         the user how to reconcile.
+const CURRENT_VERSION = '2.0';
+
 const state = {
     // Grid configuration (real-world units)
-    hexRealSize: 2,      // size in inches or cm (point-to-point)
+    hexRealSize: 1,      // hex edge length in inches or cm (quilter convention)
     quiltWidth: 30,      // width in inches or cm
     quiltHeight: 40,     // height in inches or cm
     unit: 'in',          // 'in' or 'cm'
@@ -23,6 +31,12 @@ const state = {
     cols: 0,
     rows: 0,
     hexSize: 30,         // display size in pixels
+
+    // Visual parity for row 0. 0 = row 0 is aligned (default odd-r layout),
+    // 1 = row 0 is offset right by W_h/2 (effectively even-r). Flips when an
+    // odd number of rows are added/removed from the TOP edge so that the
+    // remaining hexes keep their visual positions instead of jumping.
+    rowParity: 0,
     
     // Grid data: array of {color: string|null, colorId: number|null, locked: boolean}
     grid: [],
@@ -83,30 +97,45 @@ const state = {
 // ============================================================================
 
 /**
- * Calculate how many hexes fit in given dimensions
- * For pointy-top hexes:
- * - Width of hex = sqrt(3) * size (point-to-point across flat sides)
- * - Height of hex = 2 * size (point-to-point)
- * - Horizontal spacing = width
- * - Vertical spacing = height * 0.75 (3/4 height due to nesting)
+ * Calculate how many hexes fit in given dimensions.
+ *
+ * `hexEdgeLength` is the length of a single edge (also equal to center-to-point
+ * distance for a regular hexagon). This is the standard quilter measurement.
+ *
+ * For pointy-top hexes with edge length E:
+ *   - Point-to-point height = 2 * E
+ *   - Flat-to-flat width    = sqrt(3) * E
+ *   - Horizontal spacing    = flat-to-flat width
+ *   - Vertical spacing      = 0.75 * point-to-point height (rows nest)
  */
-function calculateGridDimensions(hexSize, quiltWidth, quiltHeight) {
-    // For pointy-top hex, "size" is the distance from center to point
-    // Point-to-point height = 2 * size
-    // So if user says "2 inch hex", that's the point-to-point measurement
-    const hexHeight = hexSize;  // point-to-point (user's measurement)
-    const radius = hexHeight / 2;
-    const hexWidth = Math.sqrt(3) * radius;
-    
-    // Horizontal: first hex takes full width, subsequent hexes overlap
-    const horizontalSpacing = hexWidth;
-    const cols = Math.floor((quiltWidth - hexWidth / 2) / horizontalSpacing) + 1;
-    
-    // Vertical: hexes nest with 3/4 overlap
-    const verticalSpacing = hexHeight * 0.75;
-    const rows = Math.floor((quiltHeight - hexHeight / 4) / verticalSpacing) + 1;
-    
-    return { cols: Math.max(1, cols), rows: Math.max(1, rows) };
+function calculateGridDimensions(hexEdgeLength, quiltWidth, quiltHeight) {
+    const E = hexEdgeLength;
+    const Wh = Math.sqrt(3) * E;   // flat-to-flat hex width
+
+    // Pick the largest `rows` such that the *trimmed* height
+    //   trimmedH = (1.5·rows - 0.5)·E
+    // fits inside `quiltHeight`. Solving (1.5·rows - 0.5)·E ≤ H gives
+    //   rows ≤ (H + E/2) / (1.5·E)
+    const rows = Math.max(
+        1,
+        Math.floor((quiltHeight + E / 2) / (1.5 * E))
+    );
+
+    // Pick the largest `cols` such that the *trimmed* width fits inside
+    // `quiltWidth`. With ≥ 2 rows there's an odd-row offset so the trimmed
+    // rectangle is W_h/2 narrower than the outer bounding box on each side:
+    //   trimmedW = cols·W_h - W_h/2          (if rows ≥ 2)
+    //            = cols·W_h                  (if rows = 1, no offset rows)
+    // Solving for cols gives:
+    //   rows ≥ 2:  cols ≤ W/W_h + 0.5
+    //   rows = 1:  cols ≤ W/W_h
+    const offsetTerm = rows >= 2 ? 0.5 : 0;
+    const cols = Math.max(
+        1,
+        Math.floor(quiltWidth / Wh + offsetTerm)
+    );
+
+    return { cols, rows };
 }
 
 /**
@@ -117,13 +146,16 @@ function hexToPixel(col, row, size) {
     const width = Math.sqrt(3) * size;
     const height = 2 * size;
     const vertSpacing = height * 0.75;
-    
-    // Offset odd rows to the right
-    const xOffset = (row % 2 === 1) ? width / 2 : 0;
-    
+
+    // Whether *this* row is the visually-offset one. The base layout is
+    // odd-r (odd rows offset), but `state.rowParity` flips this when needed
+    // (e.g. after adding an odd number of rows to the top edge).
+    const isOffsetRow = ((row + state.rowParity) % 2) === 1;
+    const xOffset = isOffsetRow ? width / 2 : 0;
+
     const x = col * width + xOffset + size * Math.sqrt(3) / 2;
     const y = row * vertSpacing + size;
-    
+
     return { x, y };
 }
 
@@ -388,6 +420,114 @@ function initializeGrid() {
     }
     state.anchors = [];
     state.swapSource = null;
+    state.rowParity = 0;
+}
+
+/** Returns true if the grid has any painted, locked, or anchored cells. */
+function gridHasContent() {
+    if (!state.grid || state.grid.length === 0) return false;
+    if (state.anchors && state.anchors.length > 0) return true;
+    return state.grid.some(cell => cell.color !== null || cell.locked);
+}
+
+/**
+ * Add or remove rows/cols on a single edge (top/bottom/left/right).
+ * Existing cell content + anchors are preserved; new cells are blank.
+ *
+ * Adding/removing an odd number of rows on the TOP edge flips
+ * `state.rowParity` so the remaining hexes keep the same SVG x-offset
+ * (odd-r vs even-r flips internally, no visual jump). All other edges
+ * leave parity untouched.
+ */
+function resizeGrid(side, count, isAdd) {
+    if (!Number.isFinite(count) || count <= 0) return false;
+
+    const oldCols = state.cols;
+    const oldRows = state.rows;
+    const oldGrid = state.grid;
+
+    let newCols = oldCols;
+    let newRows = oldRows;
+    let rowShift = 0;     // how much existing row indexes change (+ for top-add)
+    let colShift = 0;     // how much existing col indexes change (+ for left-add)
+    let parityFlipBy = 0; // # rows added/removed at top (flips parity if odd)
+
+    if (side === 'top') {
+        if (isAdd) {
+            newRows = oldRows + count;
+            rowShift = count;
+            parityFlipBy = count;
+        } else {
+            // Always keep at least 1 row.
+            const remove = Math.min(count, oldRows - 1);
+            if (remove <= 0) return false;
+            newRows = oldRows - remove;
+            rowShift = -remove;
+            parityFlipBy = remove;
+        }
+    } else if (side === 'bottom') {
+        if (isAdd) {
+            newRows = oldRows + count;
+        } else {
+            const remove = Math.min(count, oldRows - 1);
+            if (remove <= 0) return false;
+            newRows = oldRows - remove;
+        }
+    } else if (side === 'left') {
+        if (isAdd) {
+            newCols = oldCols + count;
+            colShift = count;
+        } else {
+            const remove = Math.min(count, oldCols - 1);
+            if (remove <= 0) return false;
+            newCols = oldCols - remove;
+            colShift = -remove;
+        }
+    } else if (side === 'right') {
+        if (isAdd) {
+            newCols = oldCols + count;
+        } else {
+            const remove = Math.min(count, oldCols - 1);
+            if (remove <= 0) return false;
+            newCols = oldCols - remove;
+        }
+    } else {
+        return false;
+    }
+
+    // Build the new flat grid array. New row r / col c maps from old
+    // (r - rowShift, c - colShift); cells outside the old grid are blank.
+    const newGrid = new Array(newRows * newCols);
+    for (let r = 0; r < newRows; r++) {
+        for (let c = 0; c < newCols; c++) {
+            const oldR = r - rowShift;
+            const oldC = c - colShift;
+            const inOld = oldR >= 0 && oldR < oldRows
+                       && oldC >= 0 && oldC < oldCols;
+            newGrid[r * newCols + c] = inOld
+                ? oldGrid[oldR * oldCols + oldC]
+                : { color: null, colorId: null, locked: false };
+        }
+    }
+
+    // Shift anchors; drop any that fell on cells we removed.
+    const newAnchors = [];
+    for (const a of state.anchors) {
+        const newR = a.row + rowShift;
+        const newC = a.col + colShift;
+        if (newR >= 0 && newR < newRows && newC >= 0 && newC < newCols) {
+            newAnchors.push({ ...a, row: newR, col: newC });
+        }
+    }
+
+    state.grid = newGrid;
+    state.anchors = newAnchors;
+    state.cols = newCols;
+    state.rows = newRows;
+    if (parityFlipBy & 1) {
+        state.rowParity = state.rowParity ^ 1;
+    }
+    return true;
 }
 
 /**
@@ -408,34 +548,40 @@ function getCell(row, col) {
 }
 
 /**
- * Get all hexes within a given radius (using hex distance)
- * For offset coordinates (odd-r), convert to cube coordinates
+ * Convert (row, col) offset coordinates to cube coords (x, z) with x+y+z=0,
+ * accounting for which row index is the visually-offset one. The standard
+ * odd-r conversion is `col - floor(row/2)`; with `rowParity = 1` (even-r)
+ * it becomes `col - floor((row + 1)/2)`. The unified form below works for
+ * either parity.
+ */
+function offsetToCube(row, col) {
+    const x = col - Math.floor((row + state.rowParity) / 2);
+    const z = row;
+    const y = -x - z;
+    return { x, y, z };
+}
+
+/**
+ * Get all hexes within a given hex-distance radius. Distance is computed in
+ * cube coords (Manhattan / 2), so a "radius of 1" means the centre cell plus
+ * its 6 immediate neighbours.
  */
 function getHexesInRadius(centerRow, centerCol, radius) {
     const hexes = [];
-    
-    // Convert center to cube coordinates (x, y, z where x+y+z=0)
-    const centerX = centerCol - Math.floor(centerRow / 2);
-    const centerZ = centerRow;
-    const centerY = -centerX - centerZ;
-    
-    // Check all hexes in grid
+    const c = offsetToCube(centerRow, centerCol);
+
     for (let row = 0; row < state.rows; row++) {
         for (let col = 0; col < state.cols; col++) {
-            // Convert to cube coordinates
-            const x = col - Math.floor(row / 2);
-            const z = row;
-            const y = -x - z;
-            
-            // Calculate hex distance (Manhattan distance in cube coords / 2)
-            const distance = (Math.abs(centerX - x) + Math.abs(centerY - y) + Math.abs(centerZ - z)) / 2;
-            
+            const p = offsetToCube(row, col);
+            const distance = (Math.abs(c.x - p.x)
+                            + Math.abs(c.y - p.y)
+                            + Math.abs(c.z - p.z)) / 2;
             if (distance <= radius) {
                 hexes.push({ row, col });
             }
         }
     }
-    
+
     return hexes;
 }
 
@@ -466,13 +612,16 @@ function setCell(row, col, colorId) {
 function saveToHistory() {
     // Remove any redo states
     state.history = state.history.slice(0, state.historyIndex + 1);
-    
-    // Save current state
+
+    // Capture cell content + grid structure (so resize ops are undoable too).
     const snapshot = {
         grid: state.grid.map(cell => ({ ...cell })),
-        anchors: state.anchors.map(a => ({ ...a }))
+        anchors: state.anchors.map(a => ({ ...a })),
+        cols: state.cols,
+        rows: state.rows,
+        rowParity: state.rowParity
     };
-    
+
     state.history.push(snapshot);
     
     // Trim history if too long
@@ -491,9 +640,15 @@ function saveToHistory() {
 function restoreFromHistory(snapshot) {
     state.grid = snapshot.grid.map(cell => ({ ...cell }));
     state.anchors = snapshot.anchors.map(a => ({ ...a }));
+    // Older snapshots (pre-resize feature) won't have these fields; leave the
+    // current values alone in that case.
+    if (snapshot.cols !== undefined) state.cols = snapshot.cols;
+    if (snapshot.rows !== undefined) state.rows = snapshot.rows;
+    if (snapshot.rowParity !== undefined) state.rowParity = snapshot.rowParity;
     state.swapSource = null;
     renderGrid();
     updateColorCounts();
+    updateGridInfo();
 }
 
 function undo() {
@@ -517,15 +672,22 @@ function redo() {
 function updateHistoryButtons() {
     const undoDisabled = state.historyIndex <= 0;
     const redoDisabled = state.historyIndex >= state.history.length - 1;
-    
+
+    // Sidebar History panel buttons.
     document.getElementById('undo').disabled = undoDisabled;
     document.getElementById('redo').disabled = redoDisabled;
-    
-    // Also update mini toolbar buttons
+
+    // Collapsed sidebar mini-toolbar.
     const miniUndo = document.getElementById('mini-undo');
     const miniRedo = document.getElementById('mini-redo');
     if (miniUndo) miniUndo.disabled = undoDisabled;
     if (miniRedo) miniRedo.disabled = redoDisabled;
+
+    // Canvas top-left toolbar.
+    const canvasUndo = document.getElementById('canvas-undo');
+    const canvasRedo = document.getElementById('canvas-redo');
+    if (canvasUndo) canvasUndo.disabled = undoDisabled;
+    if (canvasRedo) canvasRedo.disabled = redoDisabled;
 }
 
 // ============================================================================
@@ -535,14 +697,32 @@ function updateHistoryButtons() {
 /**
  * Render the entire hex grid
  */
+// Pixels of breathing room added to the SVG to host the architectural
+// dimension lines: width dims live above the grid (top margin) and height
+// dims live to the right of the grid (right margin). A small pad on the
+// other two sides keeps end-tick slashes from getting clipped.
+const DIM_MARGIN_PX = 140;
+const EDGE_PAD_PX = 12;
+
 function renderGrid() {
     const svg = document.getElementById('hex-grid');
-    const { width, height } = calculateCanvasSize(state.cols, state.rows, state.hexSize);
-    
-    svg.setAttribute('width', width);
-    svg.setAttribute('height', height);
-    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    
+    // Use the actual grid bounding box (not calculateCanvasSize, which adds
+    // an extra E_px buffer that we no longer need now that dim lines have
+    // their own margins).
+    const tmpDims = getQuiltDimensions();
+    const outerW_px = tmpDims.px.outerRight;
+    const outerH_px = tmpDims.px.outerBottom;
+
+    const totalW = EDGE_PAD_PX + outerW_px + DIM_MARGIN_PX;   // right margin for height dims
+    const totalH = DIM_MARGIN_PX + outerH_px + EDGE_PAD_PX;   // top margin for width dims
+
+    svg.setAttribute('width', totalW);
+    svg.setAttribute('height', totalH);
+    // viewBox origin shifts left/up so the grid still draws starting at (0,0)
+    // while leaving the top + right margins visible for dim lines.
+    svg.setAttribute('viewBox',
+        `${-EDGE_PAD_PX} ${-DIM_MARGIN_PX} ${totalW} ${totalH}`);
+
     // Clear existing content
     svg.innerHTML = '';
     
@@ -614,8 +794,228 @@ function renderGrid() {
             }
         }
     }
-    
+
+    renderDimensions(svg);
     updateStats();
+}
+
+/**
+ * Compute outer + trimmed dimensions of the rendered hex grid.
+ *
+ * For an offset (odd-r) layout of pointy-top hexes with edge length E and
+ * flat-to-flat width W_h = sqrt(3)·E:
+ *
+ *   Outer (full bounding box, including overhangs):
+ *     width  = (cols + 0.5) · W_h        (odd rows offset right by W_h/2)
+ *     height = (1.5·rows + 0.5) · E      (top/bottom points stick out by E/2)
+ *
+ *   Trimmed (rectangle remaining if all overhangs are cut off):
+ *     width  = (cols - 0.5) · W_h        (lose W_h/2 on left + right)
+ *     height = (1.5·rows - 0.5) · E      (lose E/2 on top + bottom)
+ *
+ * Returns both real-world units (using state.hexRealSize as E) and pixel
+ * coords (using state.hexSize as E_px), plus the trim boundary positions
+ * needed to draw extension lines accurately.
+ */
+function getQuiltDimensions() {
+    const E = state.hexRealSize;
+    const Wh = Math.sqrt(3) * E;
+    const E_px = state.hexSize;
+    const Wh_px = Math.sqrt(3) * E_px;
+
+    // Odd-row offset only applies when there are at least 2 rows. With a
+    // single row there's no horizontal overhang, so trimmed = outer width.
+    const hasOddRows = state.rows >= 2;
+    const offsetReal = hasOddRows ? Wh / 2 : 0;
+    const offsetPx = hasOddRows ? Wh_px / 2 : 0;
+
+    // Same idea for height: a single column doesn't change height math, but
+    // we keep the formulas symmetric for clarity.
+    return {
+        outer: {
+            width: state.cols * Wh + offsetReal,
+            height: (1.5 * state.rows + 0.5) * E
+        },
+        trimmed: {
+            width: Math.max(0, state.cols * Wh - offsetReal),
+            height: Math.max(0, (1.5 * state.rows - 0.5) * E)
+        },
+        // Pixel positions of the four key boundaries, in the SVG coord system.
+        px: {
+            outerLeft: 0,
+            outerRight: state.cols * Wh_px + offsetPx,
+            outerTop: 0,
+            outerBottom: (1.5 * state.rows + 0.5) * E_px,
+            trimmedLeft: offsetPx,
+            trimmedRight: state.cols * Wh_px,
+            trimmedTop: E_px / 2,
+            trimmedBottom: 1.5 * state.rows * E_px
+        }
+    };
+}
+
+// ----------------------------------------------------------------------------
+// Architectural dimension drawing helpers
+// ----------------------------------------------------------------------------
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Tunable visual constants for the dimension annotations. Kept in pixel units
+// inside the SVG coord system; vector-effect: non-scaling-stroke keeps line
+// weights constant under zoom.
+const DIM = {
+    gap: 6,          // gap between object edge and start of extension line
+    overshoot: 6,    // how far extension line goes past the dim line
+    tick: 6,         // half-length of the 45° slash tick mark
+    labelGap: 10,    // distance from dim line up to label baseline
+    innerOffset: 44, // px from object edge to inner (trimmed) dim line
+    outerOffset: 96  // px from object edge to outer dim line
+};
+
+function svgLine(svg, x1, y1, x2, y2, className) {
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', x1);
+    line.setAttribute('y1', y1);
+    line.setAttribute('x2', x2);
+    line.setAttribute('y2', y2);
+    line.setAttribute('class', className);
+    svg.appendChild(line);
+    return line;
+}
+
+function svgText(svg, x, y, text, className, opts = {}) {
+    const el = document.createElementNS(SVG_NS, 'text');
+    el.setAttribute('x', x);
+    el.setAttribute('y', y);
+    el.setAttribute('text-anchor', opts.anchor || 'middle');
+    el.setAttribute('class', className);
+    if (opts.transform) el.setAttribute('transform', opts.transform);
+    el.textContent = text;
+    svg.appendChild(el);
+    return el;
+}
+
+/**
+ * Draw a horizontal architectural dimension above OR below the object.
+ *   x1, x2  : extension line x-positions (object edges being measured)
+ *   yObj    : y of the object edge nearest the dim (the side facing yDim)
+ *   yDim    : y of the dimension line itself (sign of yDim - yObj decides
+ *             whether the dim is below the object (+) or above it (-))
+ *   label   : text to render at the midpoint
+ *   inner   : true for the trimmed-dim look (slightly muted)
+ */
+function drawDimensionH(svg, x1, x2, yObj, yDim, label, inner) {
+    if (x2 <= x1) return;
+    const sign = Math.sign(yDim - yObj) || 1; // +1 below, -1 above
+    // Extension lines from just past the object edge to just past the dim.
+    svgLine(svg, x1, yObj + sign * DIM.gap,
+                 x1, yDim + sign * DIM.overshoot, 'dim-extension');
+    svgLine(svg, x2, yObj + sign * DIM.gap,
+                 x2, yDim + sign * DIM.overshoot, 'dim-extension');
+    // The dimension line itself.
+    svgLine(svg, x1, yDim, x2, yDim, 'dim-line');
+    // 45° slash tick marks at each end (architectural convention).
+    svgLine(svg, x1 - DIM.tick, yDim + DIM.tick,
+                 x1 + DIM.tick, yDim - DIM.tick, 'dim-tick');
+    svgLine(svg, x2 - DIM.tick, yDim + DIM.tick,
+                 x2 + DIM.tick, yDim - DIM.tick, 'dim-tick');
+    // Label is always placed above the dim line. SVG text uses an alphabetic
+    // baseline by default (the `y` attribute is the baseline; characters
+    // extend upward from there), so `yDim - labelGap` puts the entire glyph
+    // body above the line for both top and bottom placements.
+    const labelClass = 'dim-label' + (inner ? ' dim-label-inner' : '');
+    svgText(svg, (x1 + x2) / 2, yDim - DIM.labelGap, label, labelClass);
+}
+
+/**
+ * Draw a vertical architectural dimension to the right of the object.
+ *   y1, y2  : extension line y-positions (object edges being measured)
+ *   xObj    : x of the object edge nearest the dim
+ *   xDim    : x of the dimension line itself (xObj < xDim)
+ */
+function drawDimensionV(svg, y1, y2, xObj, xDim, label, inner) {
+    if (y2 <= y1) return;
+    svgLine(svg, xObj + DIM.gap, y1, xDim + DIM.overshoot, y1, 'dim-extension');
+    svgLine(svg, xObj + DIM.gap, y2, xDim + DIM.overshoot, y2, 'dim-extension');
+    svgLine(svg, xDim, y1, xDim, y2, 'dim-line');
+    // Slashes for vertical dim line.
+    svgLine(svg, xDim - DIM.tick, y1 + DIM.tick,
+                 xDim + DIM.tick, y1 - DIM.tick, 'dim-tick');
+    svgLine(svg, xDim - DIM.tick, y2 + DIM.tick,
+                 xDim + DIM.tick, y2 - DIM.tick, 'dim-tick');
+    // Rotated label sitting to the left of the dim line, mid-span.
+    const yMid = (y1 + y2) / 2;
+    const labelX = xDim - DIM.labelGap;
+    const labelClass = 'dim-label' + (inner ? ' dim-label-inner' : '');
+    svgText(svg, labelX, yMid, label, labelClass, {
+        anchor: 'middle',
+        transform: `rotate(-90 ${labelX} ${yMid})`
+    });
+}
+
+/**
+ * Render the four architectural dimension annotations into the same SVG as
+ * the hex grid:
+ *   - Bottom inner: trimmed width  (rectangle if all overhangs are cut off)
+ *   - Bottom outer: outer width    (full bounding box including overhangs)
+ *   - Right  inner: trimmed height
+ *   - Right  outer: outer height
+ *
+ * Drawing happens after the hexes so dim lines render on top. The dim line
+ * SVG elements use vector-effect: non-scaling-stroke so their stroke weight
+ * stays constant when the SVG is zoomed.
+ */
+function renderDimensions(svg) {
+    const dims = getQuiltDimensions();
+    const u = state.unit;
+
+    // Width dim lines sit ABOVE the grid (negative y in viewBox coords).
+    // Trimmed dim is closer to the grid (smaller offset); outer is further.
+    // Extension lines start at outerTop (= 0, just above topmost hex points)
+    // so they never cross any hexes.
+    const innerYDim = dims.px.outerTop - DIM.innerOffset;
+    drawDimensionH(
+        svg,
+        dims.px.trimmedLeft,
+        dims.px.trimmedRight,
+        dims.px.outerTop,
+        innerYDim,
+        `trimmed: ${dims.trimmed.width.toFixed(2)} ${u}`,
+        true
+    );
+    const outerYDim = dims.px.outerTop - DIM.outerOffset;
+    drawDimensionH(
+        svg,
+        dims.px.outerLeft,
+        dims.px.outerRight,
+        dims.px.outerTop,
+        outerYDim,
+        `outer: ${dims.outer.width.toFixed(2)} ${u}`,
+        false
+    );
+
+    // Height dim lines sit to the RIGHT of the grid. Same convention:
+    // trimmed inner, outer further out.
+    const innerXDim = dims.px.outerRight + DIM.innerOffset;
+    drawDimensionV(
+        svg,
+        dims.px.trimmedTop,
+        dims.px.trimmedBottom,
+        dims.px.outerRight,
+        innerXDim,
+        `trimmed: ${dims.trimmed.height.toFixed(2)} ${u}`,
+        true
+    );
+    const outerXDim = dims.px.outerRight + DIM.outerOffset;
+    drawDimensionV(
+        svg,
+        dims.px.outerTop,
+        dims.px.outerBottom,
+        dims.px.outerRight,
+        outerXDim,
+        `outer: ${dims.outer.height.toFixed(2)} ${u}`,
+        false
+    );
 }
 
 /**
@@ -921,6 +1321,9 @@ function setupSidebarResize() {
 
 function setZoom(zoom) {
     state.zoom = Math.max(0.25, Math.min(4, zoom));
+    // Zoom the SVG itself; dim lines live inside the same SVG, so they scale
+    // with the hexes. Stroke width stays fixed via vector-effect on the
+    // dimension lines themselves.
     const svg = document.getElementById('hex-grid');
     svg.style.transform = `scale(${state.zoom})`;
     document.getElementById('zoom-level').textContent = `${Math.round(state.zoom * 100)}%`;
@@ -1388,15 +1791,17 @@ function exportPNG() {
                 const width = Math.sqrt(3) * state.hexSize;
                 const height = state.hexSize;
                 
-                // Get neighbor positions based on odd/even row
-                const isOddRow = row % 2 === 1;
+                // Whether this row is the visually-offset one (parity-aware).
+                // Same predicate hexToPixel uses, kept consistent so neighbor
+                // detection matches the rendered layout.
+                const isOffsetRow = ((row + state.rowParity) % 2) === 1;
                 const neighbors = {
                     right: [row, col + 1],
                     left: [row, col - 1],
-                    topRight: [row - 1, isOddRow ? col + 1 : col],
-                    topLeft: [row - 1, isOddRow ? col : col - 1],
-                    bottomRight: [row + 1, isOddRow ? col + 1 : col],
-                    bottomLeft: [row + 1, isOddRow ? col : col - 1]
+                    topRight: [row - 1, isOffsetRow ? col + 1 : col],
+                    topLeft: [row - 1, isOffsetRow ? col : col - 1],
+                    bottomRight: [row + 1, isOffsetRow ? col + 1 : col],
+                    bottomLeft: [row + 1, isOffsetRow ? col : col - 1]
                 };
                 
                 // Draw each edge only if there's no neighbor on that side (exterior)
@@ -1587,7 +1992,7 @@ function exportPNG() {
  */
 function exportToJSON() {
     const data = {
-        version: '1.0',
+        version: CURRENT_VERSION,
         hexRealSize: state.hexRealSize,
         quiltWidth: state.quiltWidth,
         quiltHeight: state.quiltHeight,
@@ -1595,6 +2000,7 @@ function exportToJSON() {
         cols: state.cols,
         rows: state.rows,
         hexSize: state.hexSize,
+        rowParity: state.rowParity,
         grid: state.grid,
         colors: state.colors,
         nextColorId: state.nextColorId,
@@ -1618,67 +2024,139 @@ function exportToJSON() {
 }
 
 /**
- * Import design from JSON file
+ * Compare two semver-ish version strings ("a.b" or "a.b.c").
+ * Returns negative if a < b, 0 if equal, positive if a > b.
+ * Missing versions are treated as 0.0.0 (older than anything).
+ */
+function compareVersions(a, b) {
+    const parse = (v) => (v || '0').toString().split('.').map(n => parseInt(n, 10) || 0);
+    const av = parse(a);
+    const bv = parse(b);
+    const len = Math.max(av.length, bv.length);
+    for (let i = 0; i < len; i++) {
+        const diff = (av[i] || 0) - (bv[i] || 0);
+        if (diff !== 0) return diff;
+    }
+    return 0;
+}
+
+/**
+ * Apply a loaded data object to state and refresh the UI.
+ * Caller is responsible for ensuring the data is already in the current
+ * format (run any needed migration first).
+ *
+ * `sourceLabel` is shown in the status bar (e.g. "imported", "loaded").
+ */
+function applyLoadedData(data, sourceLabel) {
+    state.hexRealSize = data.hexRealSize ?? 1;
+    state.quiltWidth = data.quiltWidth ?? 30;
+    state.quiltHeight = data.quiltHeight ?? 40;
+    state.unit = data.unit || 'in';
+    state.cols = data.cols;
+    state.rows = data.rows;
+    // Display pixel size: fall back to default if absent (old saves had it,
+    // but be defensive).
+    state.hexSize = data.hexSize || 30;
+    // rowParity is a v2.x addition; old files default to 0 (odd-r).
+    state.rowParity = data.rowParity ?? 0;
+    state.grid = data.grid;
+    state.colors = data.colors || [];
+    state.nextColorId = data.nextColorId || 1;
+    state.anchors = data.anchors || [];
+    state.showNumbers = data.showNumbers || false;
+
+    // Push the loaded values into the form controls.
+    document.getElementById('hex-real-size').value = state.hexRealSize;
+    document.getElementById('quilt-width').value = state.quiltWidth;
+    document.getElementById('quilt-height').value = state.quiltHeight;
+    document.getElementById('unit-select').value = state.unit;
+    document.getElementById('unit-width').textContent = state.unit;
+    document.getElementById('unit-height').textContent = state.unit;
+    document.getElementById('show-numbers').checked = state.showNumbers;
+
+    // Loading is a clean slate as far as undo history is concerned.
+    state.history = [];
+    state.historyIndex = -1;
+    saveToHistory();
+
+    updateGridInfo();
+    renderColorList();
+    renderMiniColorSelector();
+    renderGrid();
+    updateColorCounts();
+    updateToolHint();
+    setStatus(`Design ${sourceLabel}`);
+}
+
+/**
+ * If `data` is from a pre-v2.0 file, transform it in place to current format.
+ * Returns `{ data, migrated, oldSize, newSize, unit }` describing what (if
+ * anything) was changed, so callers can surface a meaningful status message.
+ *
+ * v1.0 stored `hexRealSize` as the *point-to-point* hex height. v2.0 stores it
+ * as the *edge length* (the standard quilter measurement). Since edge =
+ * point-to-point / 2, halving the stored value preserves the physical hex
+ * exactly. Width/height are left untouched, which keeps the saved cols/rows
+ * grid identical (verified algebraically: `calculateGridDimensions` returns
+ * the same cols/rows for `(oldSize, W, H)` under v1 math and `(oldSize/2, W,
+ * H)` under v2 math).
+ *
+ * v2.0+ files pass through unchanged.
+ */
+function migrateData(data) {
+    const fileVersion = data.version || null;
+    if (fileVersion && compareVersions(fileVersion, '2.0') >= 0) {
+        return { data, migrated: false };
+    }
+
+    const oldSize = data.hexRealSize ?? 2;
+    const newSize = +(oldSize / 2).toFixed(6);
+    const unit = data.unit || 'in';
+
+    const migratedData = {
+        ...data,
+        version: CURRENT_VERSION,
+        hexRealSize: newSize
+    };
+
+    return { data: migratedData, migrated: true, oldSize, newSize, unit };
+}
+
+/**
+ * Import design from JSON file (auto-migrates pre-v2.0 files).
  */
 function importFromJSON(e) {
     const file = e.target.files[0];
     if (!file) return;
-    
+
     const reader = new FileReader();
     reader.onload = function(event) {
         try {
-            const data = JSON.parse(event.target.result);
-            
-            // Validate basic structure
-            if (!data.cols || !data.rows || !data.grid) {
+            const raw = JSON.parse(event.target.result);
+
+            // Basic structural validation before we trust any fields.
+            if (!raw.cols || !raw.rows || !raw.grid) {
                 throw new Error('Invalid file format');
             }
-            
-            // Load the design
-            state.hexRealSize = data.hexRealSize || 2;
-            state.quiltWidth = data.quiltWidth || 30;
-            state.quiltHeight = data.quiltHeight || 40;
-            state.unit = data.unit || 'in';
-            state.cols = data.cols;
-            state.rows = data.rows;
-            state.hexSize = data.hexSize;
-            state.grid = data.grid;
-            state.colors = data.colors || [];
-            state.nextColorId = data.nextColorId || 1;
-            state.anchors = data.anchors || [];
-            state.showNumbers = data.showNumbers || false;
-            
-            // Update UI
-            document.getElementById('hex-real-size').value = state.hexRealSize;
-            document.getElementById('quilt-width').value = state.quiltWidth;
-            document.getElementById('quilt-height').value = state.quiltHeight;
-            document.getElementById('unit-select').value = state.unit;
-            document.getElementById('unit-width').textContent = state.unit;
-            document.getElementById('unit-height').textContent = state.unit;
-            document.getElementById('show-numbers').checked = state.showNumbers;
-            
-            // Reset history
-            state.history = [];
-            state.historyIndex = -1;
-            saveToHistory();
-            
-            // Update displays
-            updateGridInfo();
-            renderColorList();
-            renderMiniColorSelector();
-            renderGrid();
-            updateColorCounts();
-            updateToolHint();
-            setStatus('Design imported');
+
+            const result = migrateData(raw);
+            applyLoadedData(result.data, 'imported');
+            if (result.migrated) {
+                setStatus(
+                    `Imported and migrated v1 pattern: hex size ` +
+                    `${result.oldSize} → ${result.newSize} ${result.unit} ` +
+                    `(now edge length). Grid preserved.`
+                );
+            }
         } catch (error) {
             console.error('Failed to import design:', error);
             setStatus('Failed to import design: ' + error.message);
         }
     };
-    
+
     reader.readAsText(file);
-    
-    // Reset file input so the same file can be imported again if needed
+
+    // Reset file input so the same file can be imported again if needed.
     e.target.value = '';
 }
 
@@ -1687,6 +2165,7 @@ function importFromJSON(e) {
  */
 function saveState() {
     const data = {
+        version: CURRENT_VERSION,
         hexRealSize: state.hexRealSize,
         quiltWidth: state.quiltWidth,
         quiltHeight: state.quiltHeight,
@@ -1694,19 +2173,20 @@ function saveState() {
         cols: state.cols,
         rows: state.rows,
         hexSize: state.hexSize,
+        rowParity: state.rowParity,
         grid: state.grid,
         colors: state.colors,
         nextColorId: state.nextColorId,
         anchors: state.anchors,
         showNumbers: state.showNumbers
     };
-    
+
     localStorage.setItem('hexQuiltDesigner', JSON.stringify(data));
     setStatus('Design saved to browser');
 }
 
 /**
- * Load state from localStorage
+ * Load state from localStorage (auto-migrates pre-v2.0 saves).
  */
 function loadState() {
     const saved = localStorage.getItem('hexQuiltDesigner');
@@ -1714,41 +2194,37 @@ function loadState() {
         setStatus('No saved design found');
         return;
     }
-    
+
     try {
-        const data = JSON.parse(saved);
-        
-        state.hexRealSize = data.hexRealSize || 2;
-        state.quiltWidth = data.quiltWidth || 30;
-        state.quiltHeight = data.quiltHeight || 40;
-        state.unit = data.unit || 'in';
-        state.cols = data.cols;
-        state.rows = data.rows;
-        state.hexSize = data.hexSize;
-        state.grid = data.grid;
-        state.colors = data.colors;
-        state.nextColorId = data.nextColorId;
-        state.anchors = data.anchors || [];
-        state.showNumbers = data.showNumbers || false;
-        
-        // Update UI
-        document.getElementById('hex-real-size').value = state.hexRealSize;
-        document.getElementById('quilt-width').value = state.quiltWidth;
-        document.getElementById('quilt-height').value = state.quiltHeight;
-        document.getElementById('unit-select').value = state.unit;
-        document.getElementById('unit-width').textContent = state.unit;
-        document.getElementById('unit-height').textContent = state.unit;
-        document.getElementById('show-numbers').checked = state.showNumbers;
-        
-        // Reset history
-        state.history = [];
-        state.historyIndex = -1;
-        saveToHistory();
-        
-        updateGridInfo();
-        renderColorList();
-        renderGrid();
-        setStatus('Design loaded');
+        const raw = JSON.parse(saved);
+        const result = migrateData(raw);
+        applyLoadedData(result.data, 'loaded');
+
+        // Persist the upgraded format so the migration only runs once.
+        if (result.migrated) {
+            const upgraded = {
+                version: CURRENT_VERSION,
+                hexRealSize: state.hexRealSize,
+                quiltWidth: state.quiltWidth,
+                quiltHeight: state.quiltHeight,
+                unit: state.unit,
+                cols: state.cols,
+                rows: state.rows,
+                hexSize: state.hexSize,
+                rowParity: state.rowParity,
+                grid: state.grid,
+                colors: state.colors,
+                nextColorId: state.nextColorId,
+                anchors: state.anchors,
+                showNumbers: state.showNumbers
+            };
+            localStorage.setItem('hexQuiltDesigner', JSON.stringify(upgraded));
+            setStatus(
+                `Loaded and migrated v1 pattern: hex size ` +
+                `${result.oldSize} → ${result.newSize} ${result.unit} ` +
+                `(now edge length). Grid preserved.`
+            );
+        }
     } catch (e) {
         console.error('Failed to load state:', e);
         setStatus('Failed to load saved design');
@@ -2003,6 +2479,13 @@ function init() {
     
     // Grid generation
     document.getElementById('generate-grid').addEventListener('click', () => {
+        // Warn before destroying existing work. The "Generate Grid" path
+        // wipes painted cells, locks, anchors, and undo history; re-running
+        // it accidentally is easy to do.
+        if (gridHasContent() &&
+            !confirm('Generate Grid will clear your current design and undo history. Continue?')) {
+            return;
+        }
         state.hexRealSize = parseFloat(document.getElementById('hex-real-size').value) || 2;
         state.quiltWidth = parseFloat(document.getElementById('quilt-width').value) || 30;
         state.quiltHeight = parseFloat(document.getElementById('quilt-height').value) || 40;
@@ -2024,7 +2507,50 @@ function init() {
         updateGridInfo();
         setStatus(`Generated ${state.cols}×${state.rows} grid (${state.grid.length} hexes)`);
     });
-    
+
+    // ---------------- Resize widget ----------------
+    const resizeSideEl = document.getElementById('resize-side');
+    const resizeUnitLabel = document.getElementById('resize-unit-label');
+
+    // Update the "rows on" / "cols on" label based on which edge is selected.
+    const updateResizeLabel = () => {
+        const side = resizeSideEl.value;
+        const unit = (side === 'top' || side === 'bottom') ? 'rows' : 'cols';
+        resizeUnitLabel.textContent = `${unit} on`;
+    };
+    resizeSideEl.addEventListener('change', updateResizeLabel);
+    updateResizeLabel();
+
+    const performResize = (isAdd) => {
+        const count = parseInt(document.getElementById('resize-count').value, 10);
+        const side = resizeSideEl.value;
+        if (!Number.isFinite(count) || count <= 0) {
+            setStatus('Resize count must be at least 1');
+            return;
+        }
+        // Save BEFORE mutating so undo restores prior structure.
+        saveToHistory();
+        const ok = resizeGrid(side, count, isAdd);
+        if (!ok) {
+            // Roll back the history entry we just pushed if nothing happened.
+            state.history.pop();
+            state.historyIndex--;
+            updateHistoryButtons();
+            setStatus("Can't resize: would leave the grid empty");
+            return;
+        }
+        renderGrid();
+        updateGridInfo();
+        updateColorCounts();
+        const verb = isAdd ? 'Added' : 'Removed';
+        const unit = (side === 'top' || side === 'bottom') ? 'row' : 'col';
+        const plural = count === 1 ? '' : 's';
+        setStatus(`${verb} ${count} ${unit}${plural} on ${side}`);
+    };
+
+    document.getElementById('resize-add').addEventListener('click', () => performResize(true));
+    document.getElementById('resize-remove').addEventListener('click', () => performResize(false));
+
     // Color management
     document.getElementById('add-color').addEventListener('click', () => {
         const color = document.getElementById('new-color').value;
@@ -2218,6 +2744,10 @@ function init() {
     // Mini toolbar undo/redo
     document.getElementById('mini-undo').addEventListener('click', undo);
     document.getElementById('mini-redo').addEventListener('click', redo);
+
+    // Canvas top-left undo/redo
+    document.getElementById('canvas-undo').addEventListener('click', undo);
+    document.getElementById('canvas-redo').addEventListener('click', redo);
     
     // Gradient generation
     document.getElementById('generate-gradient').addEventListener('click', generateGradient);

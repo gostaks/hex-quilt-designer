@@ -45,8 +45,8 @@
             <section class="panel">
                 <h2>Grid Setup</h2>
                 <div class="input-row">
-                    <label>Hex size</label>
-                    <input type="number" id="hex-real-size" value="2" min="0.5" max="10" step="0.25">
+                    <label title="Edge length of one hexagon (the standard quilter measurement)">Hex size (edge)</label>
+                    <input type="number" id="hex-real-size" value="1" min="0.25" max="6" step="0.125" title="Edge length of one hexagon">
                     <select id="unit-select">
                         <option value="in">in</option>
                         <option value="cm">cm</option>
@@ -65,6 +65,30 @@
                 <button id="generate-grid" class="btn btn-primary">Generate Grid</button>
                 <div class="grid-info" id="grid-info">
                     <!-- Auto-calculated grid info appears here -->
+                </div>
+
+                <!--
+                    Edge resize widget. Adds or removes blank rows/cols on a
+                    chosen edge while preserving the existing design.
+                    `state.rowParity` keeps offsets visually consistent when
+                    adding/removing rows on the top edge.
+                -->
+                <div class="resize-widget">
+                    <h3 class="resize-header">Add / remove rows</h3>
+                    <div class="input-row">
+                        <input type="number" id="resize-count" value="1" min="1" max="20" style="width: 3.5rem;">
+                        <span id="resize-unit-label" class="resize-label">rows on</span>
+                        <select id="resize-side">
+                            <option value="top">top</option>
+                            <option value="bottom">bottom</option>
+                            <option value="left">left</option>
+                            <option value="right">right</option>
+                        </select>
+                    </div>
+                    <div class="resize-buttons">
+                        <button id="resize-add" class="btn btn-small" title="Add blank rows/cols on the chosen edge">+ Add</button>
+                        <button id="resize-remove" class="btn btn-small" title="Remove rows/cols from the chosen edge (anchors and content on those rows/cols are deleted)">− Remove</button>
+                    </div>
                 </div>
             </section>
 
@@ -196,6 +220,11 @@
         <!-- Main Canvas Area -->
         <main class="canvas-area">
             <div class="canvas-toolbar">
+                <!-- Undo/redo on the left, zoom on the right. -->
+                <div class="history-controls">
+                    <button class="btn-zoom" id="canvas-undo" title="Undo (Cmd/Ctrl+Z)">↶</button>
+                    <button class="btn-zoom" id="canvas-redo" title="Redo (Cmd/Ctrl+Shift+Z)">↷</button>
+                </div>
                 <div class="zoom-controls">
                     <button class="btn-zoom" id="zoom-out" title="Zoom out">−</button>
                     <span class="zoom-level" id="zoom-level">100%</span>
@@ -205,7 +234,7 @@
             </div>
             <div class="canvas-wrapper" id="canvas-wrapper">
                 <svg id="hex-grid" class="hex-grid">
-                    <!-- Hexagons rendered here -->
+                    <!-- Hexagons + architectural dimension lines rendered here -->
                 </svg>
             </div>
             <div class="status-bar">
